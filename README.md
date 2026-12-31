@@ -1,5 +1,7 @@
 # Top4 Leads — Web3 Funding Lead Cleaning & Verification Toolkit
 
+**Live page:** [https://rogzd7dev.github.io/top4-leads/](https://rogzd7dev.github.io/top4-leads/) (pricing and Base Network USDC payment details)
+
 A pure-Python (standard library only) toolkit that takes a raw list of newly
 funded Web3 projects and turns it into a verified, graded lead pack: public
 HTTP liveness checks, public contact extraction, de-duplication, and a
