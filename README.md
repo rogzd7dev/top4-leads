@@ -102,3 +102,9 @@ python3 -m unittest discover -s tests
 MIT License. Copyright (c) 2026 Contributors.
 
 See [LICENSE](LICENSE) for the full license text.
+
+## Links & Contact
+
+- **Hosted Cloud Actors (Apify Store)**: https://apify.com/bespoken
+- **Updates & Direct Contact (X)**: https://x.com/amberintel
+- **GitHub Profile**: https://github.com/rogzd7dev
