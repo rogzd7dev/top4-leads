@@ -38,7 +38,7 @@ def render_preview(rows: list[dict], title: str, limit: int = 0) -> str:
     """rows is a list of dicts from a cleaned CSV; when limit > 0, only the first limit rows are used."""
     shown = rows[:limit] if limit and limit > 0 else list(rows)
     esc = html.escape
-    parts = ["<!DOCTYPE html>", '<html lang="zh-CN">', "<head>",
+    parts = ["<!DOCTYPE html>", '<html lang="en">', "<head>",
              '<meta charset="utf-8">',
              '<meta name="viewport" content="width=device-width, initial-scale=1">',
              f"<title>{esc(title)}</title>",
@@ -52,8 +52,10 @@ def render_preview(rows: list[dict], title: str, limit: int = 0) -> str:
         round_ = esc(r.get("round", "") or "-")
         grade = esc(r.get("grade", "") or "-")
         website = (r.get("website", "") or "").strip()
-        if website:
-            wurl = website if "://" in website else "https://" + website
+        wurl = website if "://" in website else "https://" + website
+        if website and not wurl.lower().startswith(("http://", "https://")):
+            site_html = esc(website)  # shown, but never a clickable javascript: link
+        elif website:
             site_html = f'<a href="{esc(wurl, quote=True)}">{esc(website)}</a>'
         else:
             site_html = "- (website TBD - placeholder)"
@@ -85,10 +87,14 @@ def main(argv=None) -> int:
     ap.add_argument("--limit", type=int, default=0,
                     help="maximum rows to display (0=all, default 0)")
     args = ap.parse_args(argv)
-    rows = load_rows(args.input)
-    page = render_preview(rows, args.title, args.limit)
-    with open(args.out, "w", encoding="utf-8") as f:
-        f.write(page)
+    try:
+        rows = load_rows(args.input)
+        page = render_preview(rows, args.title, args.limit)
+        with open(args.out, "w", encoding="utf-8") as f:
+            f.write(page)
+    except (OSError, ValueError, csv.Error) as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 1
     shown = min(len(rows), args.limit) if args.limit > 0 else len(rows)
     print(f"preview: rows={len(rows)} shown={shown} out={args.out}")
     return 0

@@ -43,8 +43,10 @@ Requires Python 3.12+. No installation step and no dependencies.
 
 ## Input format
 
-CSV or JSON (a JSON array of objects, or `{"leads": [...]}`). Field names may
-be English or Chinese; missing fields are tolerated. Recognized fields include
+UTF-8 CSV or JSON (a JSON array of objects, or `{"leads": [...]}`). The accepted
+field names are listed in `FIELD_ALIASES` in `clean_leads.py`; missing fields
+are tolerated, and an input in which no row has a recognized name or website is
+refused. Recognized fields include
 project name, track/sector, round, website, public X, public Telegram and
 funding-source URL(s). URL fields may contain several URLs separated by
 semicolons or whitespace; each is checked and traced individually. Funding
@@ -64,13 +66,16 @@ carries its evidence and fetch timestamp.
   (contract address format, market/DEX links, explicit "no token yet"
   wording); otherwise it stays unverified.
 - **L2** — public activity within the last 7 days, proven only by structured
-  dates on public pages (`<time datetime>`, `article:published_time`,
-  JSON-LD `datePublished`). No verifiable date means "unverified — manual
+  dates on public pages (`<time datetime>`, published or modified dates in
+  `<meta>` tags, JSON-LD `datePublished` or `dateModified`). Dates in the
+  future are ignored. No verifiable date means "unverified — manual
   review", never a guess.
 - **L3** — a public BD contact point exists: a mailto / X / Telegram link on
   the site's public pages (homepage plus its directly linked contact pages),
-  or a list-provided public X/TG link that passes its liveness check. X links
-  pass a strict domain check (host must be x.com/twitter.com or a subdomain).
+  or a list-provided public X/TG link that passes its liveness check. X and
+  Telegram links found on a page pass a strict check: the host must be
+  x.com, twitter.com, t.me or telegram.me (or a subdomain), and the link must
+  name an account, so share buttons do not count.
 
 Overall grade: **A** = L1+L3 pass and L2 pass; **B** = L1+L3 pass, L2 not
 passed; **C** = other surviving rows; **D** = certainly dead websites
@@ -88,7 +93,8 @@ passed; **C** = other surviving rows; **D** = certainly dead websites
 
 `split_tracks.py` groups a cleaned CSV by track (track names are normalized
 by removing all whitespace for grouping) and writes the same four files per
-track. `preview.py` renders any cleaned subset into a single self-contained
+track. A CSV cell that a spreadsheet would run as a formula (it starts with
+`=`, `+`, `-` or `@`) is written with a leading apostrophe. `preview.py` renders any cleaned subset into a single self-contained
 HTML page (inline CSS, no external resources, all text HTML-escaped).
 
 ## Tests
@@ -97,7 +103,7 @@ HTML page (inline CSS, no external resources, all text HTML-escaped).
 python3 -m unittest discover -s tests
 ```
 
-40 tests, all against local fixtures and mocks.
+51 tests, all against local fixtures and mocks.
 
 ## License
 

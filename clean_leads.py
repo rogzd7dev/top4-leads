@@ -3,7 +3,7 @@
 
 Input: a raw lead list (CSV or JSON) with fields:
   name / track / round / website / public X / public Telegram / funding source URL
-  (Chinese or English field names both accepted; missing fields tolerated).
+  (the accepted field names are listed in FIELD_ALIASES; missing fields tolerated).
 
 It does exactly four things: public HTTP liveness checks, extraction of public
 contact points from official websites, de-duplication, and L1/L2/L3 grading with
@@ -86,15 +86,20 @@ DEAD_ERROR_KINDS = frozenset({"dns_failure", "invalid_url"})
 
 # Strict X domain rule: host must equal the domain or be a subdomain of it
 X_HOST_SUFFIXES = ("x.com", "twitter.com")
+TG_HOST_SUFFIXES = ("t.me", "telegram.me")
+# First path segments that are share buttons or site pages, not an account
+NOT_AN_ACCOUNT = frozenset({"", "intent", "share", "home", "search", "hashtag",
+                            "i", "login", "signup", "explore", "settings",
+                            "tos", "privacy", "about"})
 
 GRADE_ORDER = {"A": 0, "B": 1, "C": 2, "D": 3}
 
 # Token issuance evidence: contract addresses, major market/DEX site links, $TICKER forms (must co-occur with a token context)
-CONTRACT_RE = re.compile(r"0x[0-9a-fA-F]{40}")
+CONTRACT_RE = re.compile(r"0x[0-9a-fA-F]{40}(?![0-9a-zA-Z])")  # not a 64-digit hash
 TOKEN_LINK_HINTS = ("coinmarketcap.com", "coingecko.com", "dexscreener.com",
                     "uniswap.org", "app.uniswap.org", "pancakeswap.finance",
                     "raydium.io", "jup.ag", "geckoterminal.com")
-TOKEN_TEXT_HINTS = ("contract address", "token address", "ca:", "contract address")
+TOKEN_TEXT_RE = re.compile(r"contract address|token address|\bca:")
 NO_TOKEN_HINTS = ("no token yet", "no official token", "token not launched",
                   "token not yet issued", "token not issued yet", "no official token")
 
@@ -193,7 +198,10 @@ class Fetcher:
             return FetchResult(url=url, error="empty_url")
         if "://" not in url:
             url = "https://" + url
-        parsed = urllib.parse.urlparse(url)
+        try:
+            parsed = urllib.parse.urlparse(url)
+        except ValueError:
+            return FetchResult(url=url, error="invalid_url")
         if parsed.scheme not in ("http", "https") or not parsed.netloc:
             return FetchResult(url=url, error="invalid_url")
         last_err = ""
@@ -217,7 +225,10 @@ class Fetcher:
                 last_err = f"http_{e.code}"
             except urllib.error.URLError as e:
                 self._last_ts = time.monotonic()
-                if isinstance(e.reason, socket.gaierror):
+                if isinstance(e.reason, socket.gaierror) \
+                        and e.reason.errno == socket.EAI_AGAIN:
+                    last_err = "dns_temporary"    # The resolver did not answer: says nothing about the site
+                elif isinstance(e.reason, socket.gaierror):
                     last_err = "dns_failure"      # DNS resolution failure (returned only after retries are exhausted)
                 else:
                     last_err = f"urlerror:{e.reason}"
@@ -298,6 +309,17 @@ class PageParser(HTMLParser):
             self.text_chunks.append(data)
 
 
+def parse_page(body: str) -> PageParser:
+    """Parse a page; markup the standard parser refuses ends the parse early
+    and what was found before it is kept."""
+    parser = PageParser()
+    try:
+        parser.feed(body)
+    except (AssertionError, NotImplementedError, ValueError):
+        pass
+    return parser
+
+
 JSONLD_DATE_RE = re.compile(r'"date(?:Published|Modified)"\s*:\s*"([^"]+)"')
 ISO_DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2})?(?:Z|[+-]\d{2}:?\d{2})?)?")
 
@@ -334,24 +356,32 @@ def extract_page_dates(html: str, parser: PageParser) -> list[datetime]:
     return dates
 
 
-def _host_of(u: str) -> str:
-    raw = u if "://" in u else "https://" + u
-    host = urllib.parse.urlparse(raw).netloc.lower()
-    return host.split("@")[-1].split(":")[0]
+def _split_link(u: str):
+    """Parsed URL, or None when it is not a usable address."""
+    try:
+        return urllib.parse.urlparse(u if "://" in u else "https://" + u)
+    except ValueError:
+        return None
+
+
+def _is_account_link(u: str, suffixes: tuple) -> bool:
+    """The host must equal one of suffixes or be a subdomain of it (a mere
+    substring match such as seturionx.com or x.com.evil.example does not
+    count), and the path must name an account, not a share button."""
+    parsed = _split_link(u)
+    if parsed is None or parsed.scheme not in ("http", "https"):
+        return False
+    host = parsed.netloc.lower().split("@")[-1].split(":")[0]
+    return (any(host == h or host.endswith("." + h) for h in suffixes)
+            and parsed.path.strip("/").split("/")[0].lower() not in NOT_AN_ACCOUNT)
 
 
 def is_x_link(u: str) -> bool:
-    """Strict domain validation for X contact links: the host must equal
-    x.com / twitter.com or be a subdomain of them (host == domain, or host
-    ends with "." + domain); a mere substring match does not count, so
-    seturionx.com, notx.com and x.com.evil.example are not X links."""
-    host = _host_of(u)
-    return any(host == h or host.endswith("." + h) for h in X_HOST_SUFFIXES)
+    return _is_account_link(u, X_HOST_SUFFIXES)
 
 
 def is_tg_link(u: str) -> bool:
-    host = urllib.parse.urlparse(u).netloc.lower()
-    return "t.me" in host or "telegram.me" in host or "telegram.org" in host
+    return _is_account_link(u, TG_HOST_SUFFIXES)
 
 
 def extract_contacts(parser: PageParser, page_url: str) -> tuple[list[dict], list[str]]:
@@ -374,14 +404,18 @@ def extract_contacts(parser: PageParser, page_url: str) -> tuple[list[dict], lis
             if addr and "@" in addr:
                 add("email", addr)
             continue
-        abs_url = urllib.parse.urljoin(page_url, href)
+        try:
+            abs_url = urllib.parse.urljoin(page_url, href)
+            parsed = urllib.parse.urlparse(abs_url)
+        except ValueError:
+            continue  # an unusable link on the page
         if is_x_link(abs_url):
             add("x", abs_url)
         elif is_tg_link(abs_url):
             add("telegram", abs_url)
         else:
-            host = urllib.parse.urlparse(abs_url).netloc.lower()
-            path = urllib.parse.urlparse(abs_url).path.lower()
+            host = parsed.netloc.lower()
+            path = parsed.path.lower()
             if host == site_host and any(h in path for h in CONTACT_PATH_HINTS):
                 if abs_url.rstrip("/") != page_url.rstrip("/"):
                     followups.append(abs_url)
@@ -403,7 +437,7 @@ def detect_token(html_text: str, parser: PageParser) -> tuple[str, str]:
     for hint in NO_TOKEN_HINTS:
         if hint in low:
             return "Signs of no token yet", f"Website text contains '{hint}'"
-    if any(h in low for h in TOKEN_TEXT_HINTS) and ("token" in low or "token" in text):
+    if TOKEN_TEXT_RE.search(low) and "token" in low:
         return "Token issued", "Website text shows a contract/token address context"
     return UNVERIFIED, ""
 
@@ -437,20 +471,26 @@ def load_leads(path: str) -> list[Lead]:
     if path.lower().endswith(".json"):
         with open(path, encoding="utf-8-sig") as f:
             data = json.load(f)
-        rows = data if isinstance(data, list) else data.get("leads", [])
-        return [normalize_row(r, i + 1) for i, r in enumerate(rows)]
-    with open(path, encoding="utf-8-sig", newline="") as f:
-        reader = csv.DictReader(f)
-        return [normalize_row(r, i + 1) for i, r in enumerate(reader)]
+        rows = data.get("leads") if isinstance(data, dict) else data
+        if not isinstance(rows, list) or not all(isinstance(r, dict) for r in rows):
+            raise ValueError("JSON input must be an array of objects or {\"leads\": [...]}")
+    else:
+        with open(path, encoding="utf-8-sig", newline="") as f:
+            rows = list(csv.DictReader(f))
+    leads = [normalize_row(r, i + 1) for i, r in enumerate(rows)]
+    if leads and not any(lead.name or lead.website for lead in leads):
+        raise ValueError("no row has a project name or website under a recognized field name")
+    return leads
 
 
 def domain_of(url: str) -> str:
-    host = urllib.parse.urlparse(url if "://" in url else "https://" + url).netloc.lower()
+    parsed = _split_link(url)
+    host = parsed.netloc.lower() if parsed else url.strip().lower()
     return host[4:] if host.startswith("www.") else host
 
 
 def name_key(name: str) -> str:
-    return re.sub("[^a-z0-9" + "\N{CJK UNIFIED IDEOGRAPH-4E00}" + "-" + "\N{CJK UNIFIED IDEOGRAPH-9FFF}" + "]+", "", (name or "").lower())
+    return re.sub("[^a-z0-9" + chr(0x4E00) + "-" + chr(0x9FFF) + "]+", "", (name or "").lower())
 
 
 def completeness(lead: Lead) -> int:
@@ -474,7 +514,7 @@ def dedupe(leads: list[Lead]) -> list[Lead]:
             if completeness(lead) > completeness(keep):
                 keep, drop = lead, keep
                 groups[key] = keep
-            keep.merged_rows.append(drop.row_no)
+            keep.merged_rows += [drop.row_no, *drop.merged_rows]
             for f in ("track", "round", "website", "x_url", "tg_url", "funding_url"):
                 if not getattr(keep, f) and getattr(drop, f):
                     setattr(keep, f, getattr(drop, f))
@@ -501,8 +541,7 @@ def check_lead(lead: Lead, fetcher: Fetcher, now: datetime) -> CheckedLead:
     # Website page parsing: contact points, token issuance, dates
     all_dates: list[tuple[datetime, str]] = []
     if out.site and out.site.ok and out.site.body:
-        parser = PageParser()
-        parser.feed(out.site.body)
+        parser = parse_page(out.site.body)
         parsers.append((out.site.final_url, parser, out.site.body))
         contacts, followups = extract_contacts(parser, out.site.final_url)
         out.contacts.extend(contacts)
@@ -510,8 +549,7 @@ def check_lead(lead: Lead, fetcher: Fetcher, now: datetime) -> CheckedLead:
         for f_url in followups:
             sub = fetcher.fetch(f_url)
             if sub.ok and sub.body:
-                p2 = PageParser()
-                p2.feed(sub.body)
+                p2 = parse_page(sub.body)
                 parsers.append((sub.final_url, p2, sub.body))
                 c2, _ = extract_contacts(p2, sub.final_url)
                 out.contacts.extend(c2)
@@ -524,8 +562,7 @@ def check_lead(lead: Lead, fetcher: Fetcher, now: datetime) -> CheckedLead:
     # X/TG page dates (only count when a public page provides them; check each URL)
     for chk in out.x_results + out.tg_results:
         if chk.ok and chk.body:
-            p = PageParser()
-            p.feed(chk.body)
+            p = parse_page(chk.body)
             for dt in extract_page_dates(chk.body, p):
                 all_dates.append((dt, chk.final_url))
     for url, parser, html in parsers:
@@ -553,17 +590,18 @@ def check_lead(lead: Lead, fetcher: Fetcher, now: datetime) -> CheckedLead:
                 f"Website 200, but all funding sources were unreachable when checked one by one ({trace})"
 
     # ---- L2 (last 7 days; conclude only when a structured date is verifiable) ----
-    if all_dates:
-        newest, src = max(all_dates, key=lambda t: t[0])
+    past_dates = [d for d in all_dates if d[0] <= now]  # An announced future event is not activity
+    if past_dates:
+        newest, src = max(past_dates, key=lambda t: t[0])
         age = now - newest
-        if timedelta(0) <= age <= timedelta(days=L2_WINDOW_DAYS):
+        if age <= timedelta(days=L2_WINDOW_DAYS):
             out.l2 = PASS
             out.l2_note = f"Structured date on public page {newest.date().isoformat()} ({src})"
-        elif age > timedelta(days=L2_WINDOW_DAYS):
+        else:
             out.l2 = FAIL
             out.l2_note = f"Latest verifiable public date {newest.date().isoformat()}, over {L2_WINDOW_DAYS}  days ({src})"
-        else:
-            out.l2_note = "The public page date is later than the fetch time and is not trusted"
+    elif all_dates:
+        out.l2_note = "The public page date is later than the fetch time and is not trusted"
     else:
         out.l2_note = "No verifiable structured date was obtained from the public page; manual check of X/TG the last  7 days of activity"
 
@@ -667,12 +705,20 @@ def sort_key(c: CheckedLead):
     return (GRADE_ORDER[c.grade], -len(c.contacts), name_key(c.lead.name))
 
 
+def _plain_cell(value):
+    """Spreadsheets run cells that start like this as formulas; a leading
+    apostrophe makes them plain text."""
+    if isinstance(value, str) and len(value) > 1 and value[0] in "=+-@\t\r":
+        return "'" + value
+    return value
+
+
 def write_csv(path: str, rows: list[dict]):
     with open(path, "w", encoding="utf-8-sig", newline="") as f:
         w = csv.DictWriter(f, fieldnames=CSV_FIELDS)
         w.writeheader()
         for r in rows:
-            w.writerow(r)
+            w.writerow({k: _plain_cell(v) for k, v in r.items()})
 
 
 def write_markdown(path: str, checked: list[CheckedLead], generated_at: str):
@@ -731,7 +777,15 @@ def run(input_path: str, out_dir: str, fetcher: Fetcher, now: datetime,
     import os
     os.makedirs(out_dir, exist_ok=True)
     leads = dedupe(load_leads(input_path))
-    checked = [check_lead(lead, fetcher, now) for lead in leads]
+    checked = []
+    for lead in leads:
+        try:
+            checked.append(check_lead(lead, fetcher, now))
+        except Exception as e:  # One page must not lose the results of all the others
+            note = f"Check failed: {type(e).__name__}"
+            checked.append(CheckedLead(
+                lead=lead, fetched_at=now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                site_class=SITE_BLOCKED, l1_note=note, l2_note=note, l3_note=note))
     if enricher is not None:  # M3 cross-check (optional, off by default, does not affect current grading rules)
         for c in checked:
             enricher(c, now)
@@ -770,7 +824,11 @@ def main(argv=None) -> int:
     if args.enrich:
         import enrich as _enrich
         enricher = _enrich.make_enricher()
-    summary = run(args.input, args.out_dir, fetcher, now, enricher=enricher)
+    try:
+        summary = run(args.input, args.out_dir, fetcher, now, enricher=enricher)
+    except (OSError, ValueError, csv.Error) as e:
+        print(f"error: {args.input}: {e}", file=sys.stderr)
+        return 1
     print(json.dumps(summary, ensure_ascii=False))
     return 0
 

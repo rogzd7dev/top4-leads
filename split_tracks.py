@@ -28,8 +28,10 @@ UNCLASSIFIED = "Unclassified"
 
 
 def track_dir_name(track: str) -> str:
-    name = re.sub(r"[/\\:\*\?\"<>\|\s]+", "_", (track or "").strip()).strip("_")
-    return name or UNCLASSIFIED
+    """One safe path component: no separators, no leading dot (so never ".."),
+    and short enough for any file system."""
+    name = re.sub(r"[\x00-\x1f/\\:\*\?\"<>\|\s]+", "_", (track or "").strip())
+    return name.strip("_.")[:60] or UNCLASSIFIED
 
 
 def write_track_report(path: str, track: str, rows: list[dict], generated_at: str):
@@ -64,9 +66,18 @@ def split_tracks(cleaned_path: str, out_dir: str,
         groups[track].append(r)
     os.makedirs(out_dir, exist_ok=True)
     summary: dict[str, dict] = {}
+    used: set[str] = set()
     for track in order:
         sub = groups[track]
-        tdir = os.path.join(out_dir, track_dir_name(track))
+        # Two tracks may map to one name ("A/B" and "A_B", or only differ in
+        # case, which some file systems ignore): number the later one.
+        base = dir_name = track_dir_name(track)
+        n = 2
+        while dir_name.lower() in used:
+            dir_name = f"{base}_{n}"
+            n += 1
+        used.add(dir_name.lower())
+        tdir = os.path.join(out_dir, dir_name)
         os.makedirs(tdir, exist_ok=True)
         cl.write_csv(os.path.join(tdir, "cleaned.csv"), sub)
         alive = [r for r in sub if r.get("grade") != "D"]
@@ -76,7 +87,7 @@ def split_tracks(cleaned_path: str, out_dir: str,
                      alive[cl.FREE_PACK_SIZE:cl.FREE_PACK_SIZE + cl.PAID_PACK_SIZE])
         write_track_report(os.path.join(tdir, "report.md"), track, sub, generated_at)
         summary[track] = {
-            "dir": track_dir_name(track),
+            "dir": dir_name,
             "total": len(sub),
             "grades": {g: sum(1 for r in sub if r.get("grade") == g) for g in "ABCD"},
             "free_pack": min(len(alive), cl.FREE_PACK_SIZE),
@@ -90,7 +101,11 @@ def main(argv=None) -> int:
     ap.add_argument("input", help="cleaned.csv path")
     ap.add_argument("--out-dir", default="tracks-out", help="per-track pack output root directory")
     args = ap.parse_args(argv)
-    summary = split_tracks(args.input, args.out_dir)
+    try:
+        summary = split_tracks(args.input, args.out_dir)
+    except (OSError, ValueError, csv.Error) as e:
+        print(f"error: {args.input}: {e}", file=sys.stderr)
+        return 1
     print(json.dumps(summary, ensure_ascii=False))
     return 0
 
